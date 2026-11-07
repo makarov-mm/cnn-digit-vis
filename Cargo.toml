@@ -1,7 +1,13 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = ["core", "app"]
 default-members = ["app"]
 
-[profile.release]
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+
+# Training is far too slow unoptimized: the network is optimized in debug builds too.
+[profile.dev.package.cnn_core]
 opt-level = 3

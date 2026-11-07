@@ -1,46 +1,49 @@
-use cnn_core::cnn::Cnn;
-use cnn_core::tensor::Rng;
-use std::time::Instant;
+//! Trains the network ahead of time, with the test accuracy after every epoch, and saves
+//! the weights for the app:
+//!
+//! ```text
+//! cargo run -p cnn_core --release --example train -- [data-dir] [train-images] [epochs]
+//! ```
 
-fn main() {
-    let dir = "data";
-    let train_n: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(10000);
-    let epochs: usize = std::env::args().nth(3).and_then(|s| s.parse().ok()).unwrap_or(3);
+use cnn_core::mnist::{Dataset, Split};
+use cnn_core::train::{Progress, TrainConfig, train};
+use cnn_core::{DATA_DIR, WEIGHTS_FILE};
+use std::process::ExitCode;
 
-    let mut train = cnn_core::mnist::load(&dir, false).expect("train data");
-    let test = cnn_core::mnist::load(&dir, true).expect("test data");
-    train.truncate(train_n);
-    println!("train {} test {}", train.len(), test.len());
-
-    let mut net = Cnn::new(1);
-    let mut rng = Rng::new(7);
-    let batch = 32;
-    let mut lr = 0.08;
-
-    for ep in 0..epochs {
-        for i in (0..train.len()).rev() {
-            let j = rng.below(i + 1);
-            train.swap(i, j);
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
         }
-        let t = Instant::now();
-        let mut loss = 0.0;
-        let mut nb = 0;
-        let mut s = 0;
-        while s < train.len() {
-            let end = (s + batch).min(train.len());
-            loss += net.train_batch(&train[s..end], lr);
-            nb += 1;
-            s = end;
-        }
-        let mut correct = 0;
-        for (x, y) in test.iter() {
-            if net.predict(x) == *y as usize { correct += 1; }
-        }
-        let acc = 100.0 * correct as f32 / test.len() as f32;
-        println!("epoch {}: loss {:.3}  test acc {:.2}%  ({:.1}s)", ep + 1, loss / nb as f32, acc, t.elapsed().as_secs_f32());
-        lr *= 0.7;
     }
+}
 
-    net.save("weights.bin").expect("save weights");
-    println!("saved weights.bin");
+fn run() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let usage = "usage: train [data-dir] [train-images] [epochs]";
+    let number = |i: usize, default: usize| match args.get(i) {
+        Some(arg) => arg.parse().map_err(|_| format!("not a number: {arg}\n{usage}")),
+        None => Ok(default),
+    };
+    let dir = args.first().map_or(DATA_DIR, String::as_str);
+    let defaults = TrainConfig::default();
+    let config = TrainConfig { images: number(1, defaults.images)?, epochs: number(2, defaults.epochs)?, ..defaults };
+
+    let load = |split| Dataset::load(dir, split).map_err(|e| format!("{e} (see the README for MNIST)"));
+    let data = load(Split::Train)?;
+    let test = load(Split::Test)?;
+    println!("train {}  test {}", config.images.min(data.len()), test.len());
+
+    let net = train(&data, Some(&test), &config, |progress| {
+        if let Progress::Epoch { epoch, loss, accuracy, time } = progress {
+            let accuracy = accuracy.unwrap_or_default();
+            println!("epoch {}: loss {loss:.3}  test acc {accuracy:.2}%  ({:.1}s)", epoch + 1, time.as_secs_f32());
+        }
+    });
+
+    net.save(WEIGHTS_FILE).map_err(|e| format!("{WEIGHTS_FILE}: {e}"))?;
+    println!("saved {WEIGHTS_FILE}");
+    Ok(())
 }

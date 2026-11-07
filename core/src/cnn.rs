@@ -1,166 +1,183 @@
-use crate::layers::{relu_inplace, softmax, Conv, Dense, MaxPool};
-use crate::tensor::{argmax, Rng, Vol};
-use std::fs::File;
-use std::io::{Read, Write};
+use crate::layers::{Conv, Dense, max_pool, max_pool_backward, relu, relu_backward, softmax};
+use crate::tensor::{Rng, Vol, argmax};
+use std::fs;
+use std::io;
+use std::path::Path;
 
-// 1x28x28 -> conv(8) -> pool -> conv(16) -> pool -> fc(64) -> fc(10)
+/// The network:
+///
+/// ```text
+/// input 1×28×28
+///   -> conv 3×3, 8 filters  -> ReLU -> max-pool 2×2   (8 × 14×14)
+///   -> conv 3×3, 16 filters -> ReLU -> max-pool 2×2   (16 × 7×7)
+///   -> dense 64 -> ReLU
+///   -> dense 10 -> softmax
+/// ```
+///
+/// It holds the parameters only; a forward pass fills an [`Activations`].
+#[derive(Clone, Debug)]
 pub struct Cnn {
     pub conv1: Conv,
-    pub pool1: MaxPool,
     pub conv2: Conv,
-    pub pool2: MaxPool,
     pub fc1: Dense,
     pub fc2: Dense,
-
-    pub a_c1: Vol,
-    pub a_p1: Vol,
-    pub a_c2: Vol,
-    pub a_p2: Vol,
-    pub a_fc1: Vec<f32>,
-    pub probs: Vec<f32>,
 }
 
+/// Everything a forward pass produces: kept for the backward pass, and to be shown.
+#[derive(Clone, Debug, Default)]
+pub struct Activations {
+    pub conv1: Vol,      // 8 × 28×28, after ReLU
+    pub pool1: Vol,      // 8 × 14×14
+    pub conv2: Vol,      // 16 × 14×14, after ReLU
+    pub pool2: Vol,      // 16 × 7×7
+    pub fc1: Vec<f32>,   // 64, after ReLU
+    pub probs: Vec<f32>, // 10
+    pool1_winners: Vec<u8>,
+    pool2_winners: Vec<u8>,
+}
+
+/// The gradients flowing back through the layers: scratch space for the backward pass.
+#[derive(Default)]
+pub(crate) struct Backprop {
+    logits: Vec<f32>,
+    fc1: Vec<f32>,
+    pool2: Vec<f32>,
+    conv2: Vol,
+    pool1: Vol,
+    conv1: Vol,
+}
+
+const MAGIC: &[u8; 4] = b"CNN1";
+
 impl Cnn {
-    pub fn new(seed: u64) -> Cnn {
+    pub fn new(seed: u64) -> Self {
         let mut rng = Rng::new(seed);
-        Cnn {
+        Self {
             conv1: Conv::new(1, 8, 3, &mut rng),
-            pool1: MaxPool::new(),
             conv2: Conv::new(8, 16, 3, &mut rng),
-            pool2: MaxPool::new(),
             fc1: Dense::new(16 * 7 * 7, 64, &mut rng),
             fc2: Dense::new(64, 10, &mut rng),
-            a_c1: Vol::zeros(0, 0, 0),
-            a_p1: Vol::zeros(0, 0, 0),
-            a_c2: Vol::zeros(0, 0, 0),
-            a_p2: Vol::zeros(0, 0, 0),
-            a_fc1: Vec::new(),
-            probs: vec![0.1; 10],
         }
     }
 
-    pub fn forward(&mut self, input: &Vol) -> &[f32] {
-        let mut c1 = self.conv1.forward(input);
-        relu_inplace(&mut c1.data);
-        self.a_c1 = c1;
-        self.a_p1 = self.pool1.forward(&self.a_c1);
-
-        let mut c2 = self.conv2.forward(&self.a_p1);
-        relu_inplace(&mut c2.data);
-        self.a_c2 = c2;
-        self.a_p2 = self.pool2.forward(&self.a_c2);
-
-        let mut h = self.fc1.forward(&self.a_p2.data);
-        relu_inplace(&mut h);
-        self.a_fc1 = h;
-
-        let logits = self.fc2.forward(&self.a_fc1);
-        self.probs = softmax(&logits);
-        &self.probs
-    }
-
-    pub(crate) fn backward(&mut self, label: usize) {
-        let mut g: Vec<f32> = self.probs.clone();
-        g[label] -= 1.0;
-
-        let mut g_fc1 = self.fc2.backward(&g);
-        for i in 0..g_fc1.len() {
-            if self.a_fc1[i] <= 0.0 { g_fc1[i] = 0.0; }
+    /// The same shape, all zeros (for gradients).
+    pub(crate) fn zeros_like(&self) -> Self {
+        Self {
+            conv1: self.conv1.zeros_like(),
+            conv2: self.conv2.zeros_like(),
+            fc1: self.fc1.zeros_like(),
+            fc2: self.fc2.zeros_like(),
         }
+    }
 
-        let g_flat = self.fc1.backward(&g_fc1);
-        let g_p2 = Vol { c: self.a_p2.c, h: self.a_p2.h, w: self.a_p2.w, data: g_flat };
+    /// Runs the network on a 1×28×28 input; `act.probs` are the class probabilities.
+    pub fn forward(&self, input: &Vol, act: &mut Activations) {
+        self.conv1.forward(input, &mut act.conv1);
+        relu(&mut act.conv1.data);
+        max_pool(&act.conv1, &mut act.pool1, &mut act.pool1_winners);
 
-        let mut g_c2 = self.pool2.backward(&g_p2);
-        for i in 0..g_c2.data.len() {
-            if self.a_c2.data[i] <= 0.0 { g_c2.data[i] = 0.0; }
+        self.conv2.forward(&act.pool1, &mut act.conv2);
+        relu(&mut act.conv2.data);
+        max_pool(&act.conv2, &mut act.pool2, &mut act.pool2_winners);
+
+        self.fc1.forward(&act.pool2.data, &mut act.fc1);
+        relu(&mut act.fc1);
+
+        self.fc2.forward(&act.fc1, &mut act.probs);
+        softmax(&mut act.probs);
+    }
+
+    /// The most likely digit.
+    pub fn predict(&self, input: &Vol, act: &mut Activations) -> usize {
+        self.forward(input, act);
+        argmax(&act.probs)
+    }
+
+    /// Adds the gradients of the cross-entropy loss for `label` to `grads`, after a
+    /// forward pass on `input` that left `act`.
+    pub(crate) fn backward(&self, input: &Vol, act: &Activations, label: usize, grads: &mut Cnn, g: &mut Backprop) {
+        // Softmax and cross-entropy together: the gradient of the logits is p - onehot.
+        g.logits.clear();
+        g.logits.extend_from_slice(&act.probs);
+        g.logits[label] -= 1.0;
+
+        self.fc2.backward(&act.fc1, &g.logits, &mut grads.fc2, Some(&mut g.fc1));
+        relu_backward(&mut g.fc1, &act.fc1);
+
+        self.fc1.backward(&act.pool2.data, &g.fc1, &mut grads.fc1, Some(&mut g.pool2));
+
+        max_pool_backward(&act.conv2, &g.pool2, &act.pool2_winners, &mut g.conv2);
+        relu_backward(&mut g.conv2.data, &act.conv2.data);
+        self.conv2.backward(&act.pool1, &g.conv2, &mut grads.conv2, Some(&mut g.pool1));
+
+        max_pool_backward(&act.conv1, &g.pool1.data, &act.pool1_winners, &mut g.conv1);
+        relu_backward(&mut g.conv1.data, &act.conv1.data);
+        self.conv1.backward(input, &g.conv1, &mut grads.conv1, None); // the input needs no gradient
+    }
+
+    /// The parameter tensors, in the order of the weights file.
+    fn tensors(&self) -> [&Vec<f32>; 8] {
+        [&self.conv1.w, &self.conv1.b, &self.conv2.w, &self.conv2.b, &self.fc1.w, &self.fc1.b, &self.fc2.w, &self.fc2.b]
+    }
+
+    fn tensors_mut(&mut self) -> [&mut Vec<f32>; 8] {
+        [
+            &mut self.conv1.w,
+            &mut self.conv1.b,
+            &mut self.conv2.w,
+            &mut self.conv2.b,
+            &mut self.fc1.w,
+            &mut self.fc1.b,
+            &mut self.fc2.w,
+            &mut self.fc2.b,
+        ]
+    }
+
+    /// Sets every parameter to zero.
+    pub(crate) fn clear(&mut self) {
+        for tensor in self.tensors_mut() {
+            tensor.fill(0.0);
         }
-
-        let g_p1 = self.conv2.backward(&g_c2);
-
-        let mut g_c1 = self.pool1.backward(&g_p1);
-        for i in 0..g_c1.data.len() {
-            if self.a_c1.data[i] <= 0.0 { g_c1.data[i] = 0.0; }
-        }
-
-        let _ = self.conv1.backward(&g_c1);
     }
 
-    pub fn loss(&mut self, input: &Vol, label: usize) -> f32 {
-        self.forward(input);
-        -(self.probs[label].max(1e-12)).ln()
-    }
-
-    pub fn predict(&mut self, input: &Vol) -> usize {
-        self.forward(input);
-        argmax(&self.probs)
-    }
-
-    fn zero_grad(&mut self) {
-        self.conv1.zero_grad();
-        self.conv2.zero_grad();
-        self.fc1.zero_grad();
-        self.fc2.zero_grad();
-    }
-
-    fn step(&mut self, lr: f32, scale: f32) {
-        self.conv1.step(lr, scale);
-        self.conv2.step(lr, scale);
-        self.fc1.step(lr, scale);
-        self.fc2.step(lr, scale);
-    }
-
-    pub fn train_batch(&mut self, batch: &[(Vol, u8)], lr: f32) -> f32 {
-        self.zero_grad();
-        let mut loss = 0.0;
-        for (x, y) in batch {
-            let y = *y as usize;
-            self.forward(x);
-            loss += -(self.probs[y].max(1e-12)).ln();
-            self.backward(y);
-        }
-        self.step(lr, 1.0 / batch.len() as f32);
-        loss / batch.len() as f32
-    }
-
-    pub fn save(&self, path: &str) -> std::io::Result<()> {
-        let mut f = File::create(path)?;
-        f.write_all(b"CNN1")?;
-        for blob in [&self.conv1.w, &self.conv1.b, &self.conv2.w, &self.conv2.b,
-                     &self.fc1.w, &self.fc1.b, &self.fc2.w, &self.fc2.b] {
-            for v in blob.iter() { f.write_all(&v.to_le_bytes())?; }
-        }
-        Ok(())
-    }
-
-    pub fn try_load(&mut self, path: &str) -> bool {
-        let Ok(mut f) = File::open(path) else { return false; };
-        let mut magic = [0u8; 4];
-        if f.read_exact(&mut magic).is_err() || &magic != b"CNN1" { return false; }
-        let mut rest = Vec::new();
-        if f.read_to_end(&mut rest).is_err() { return false; }
-
-        let total = self.conv1.w.len() + self.conv1.b.len() + self.conv2.w.len() + self.conv2.b.len()
-            + self.fc1.w.len() + self.fc1.b.len() + self.fc2.w.len() + self.fc2.b.len();
-        if rest.len() != total * 4 { return false; }
-
-        let mut off = 0;
-        let read_into = |dst: &mut [f32], off: &mut usize| {
-            for v in dst.iter_mut() {
-                let bytes = [rest[*off], rest[*off + 1], rest[*off + 2], rest[*off + 3]];
-                *v = f32::from_le_bytes(bytes);
-                *off += 4;
+    /// self += other
+    pub(crate) fn add(&mut self, other: &Cnn) {
+        for (tensor, other) in self.tensors_mut().into_iter().zip(other.tensors()) {
+            for (v, o) in tensor.iter_mut().zip(other) {
+                *v += o;
             }
+        }
+    }
+
+    /// A gradient descent step: self -= rate · gradients.
+    pub(crate) fn descend(&mut self, gradients: &Cnn, rate: f32) {
+        for (tensor, gradient) in self.tensors_mut().into_iter().zip(gradients.tensors()) {
+            for (v, g) in tensor.iter_mut().zip(gradient) {
+                *v -= rate * g;
+            }
+        }
+    }
+
+    /// Saves the weights: "CNN1", then every parameter as a little-endian f32.
+    pub fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend(self.tensors().into_iter().flatten().flat_map(|v| v.to_le_bytes()));
+        fs::write(path, bytes)
+    }
+
+    /// A network with the weights saved by [`Cnn::save`].
+    pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
+        let bytes = fs::read(path)?;
+        let mut net = Self::new(0);
+        let size = net.tensors().iter().map(|t| t.len() * 4).sum::<usize>();
+        let values = match bytes.split_first_chunk::<4>() {
+            Some((magic, values)) if magic == MAGIC && values.len() == size => values,
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "not a weights file for this network")),
         };
-        
-        read_into(&mut self.conv1.w, &mut off);
-        read_into(&mut self.conv1.b, &mut off);
-        read_into(&mut self.conv2.w, &mut off);
-        read_into(&mut self.conv2.b, &mut off);
-        read_into(&mut self.fc1.w, &mut off);
-        read_into(&mut self.fc1.b, &mut off);
-        read_into(&mut self.fc2.w, &mut off);
-        read_into(&mut self.fc2.b, &mut off);
-        true
+        let (floats, _) = values.as_chunks::<4>();
+        for (v, &bytes) in net.tensors_mut().into_iter().flatten().zip(floats) {
+            *v = f32::from_le_bytes(bytes);
+        }
+        Ok(net)
     }
 }

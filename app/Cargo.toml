@@ -1,11 +1,8 @@
 [package]
 name = "cnn-viz"
-version = "0.1.0"
-edition = "2021"
-
-[[bin]]
-name = "cnn-viz"
-path = "src/main.rs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 cnn_core = { path = "../core" }

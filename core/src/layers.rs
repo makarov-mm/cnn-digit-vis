@@ -1,245 +1,230 @@
-use crate::tensor::{Rng, Vol};
+//! The layers, forward and backward. They hold only their parameters: what a forward
+//! pass produces is kept by the caller and handed back to the backward pass.
 
+use crate::tensor::{Rng, Vol, argmax, axpy, dot};
+use std::ops::Range;
+
+/// A k×k convolution with stride 1 and zero padding that keeps the size ("same").
+#[derive(Clone, Debug)]
 pub struct Conv {
     pub in_c: usize,
     pub out_c: usize,
     pub k: usize,
-    pub pad: usize,
-    pub w: Vec<f32>,
-    pub b: Vec<f32>,
-    pub dw: Vec<f32>,
-    pub db: Vec<f32>,
-    input: Vol,
+    pub w: Vec<f32>, // out_c × in_c × k × k
+    pub b: Vec<f32>, // out_c
 }
 
 impl Conv {
-    pub fn new(in_c: usize, out_c: usize, k: usize, rng: &mut Rng) -> Conv {
-        let n = out_c * in_c * k * k;
+    /// He initialization, for the ReLU that follows.
+    pub fn new(in_c: usize, out_c: usize, k: usize, rng: &mut Rng) -> Self {
         let scale = (2.0 / (in_c * k * k) as f32).sqrt();
-        let w: Vec<f32> = (0..n).map(|_| rng.gaussian() * scale).collect();
-        Conv {
-            in_c,
-            out_c,
-            k,
-            pad: k / 2,
-            w,
-            b: vec![0.0; out_c],
-            dw: vec![0.0; n],
-            db: vec![0.0; out_c],
-            input: Vol::zeros(0, 0, 0),
-        }
+        let w = (0..out_c * in_c * k * k).map(|_| rng.gaussian() * scale).collect();
+        Self { in_c, out_c, k, w, b: vec![0.0; out_c] }
     }
 
-    #[inline]
-    fn widx(&self, oc: usize, ic: usize, ky: usize, kx: usize) -> usize {
-        ((oc * self.in_c + ic) * self.k + ky) * self.k + kx
+    /// The same shape, all zeros (for gradients).
+    pub fn zeros_like(&self) -> Self {
+        Self { w: vec![0.0; self.w.len()], b: vec![0.0; self.b.len()], ..*self }
     }
 
-    pub fn forward(&mut self, x: &Vol) -> Vol {
-        self.input = x.clone();
+    /// The k×k weights from input channel `ic` to output channel `oc`.
+    fn kernel(&self, oc: usize, ic: usize) -> Range<usize> {
+        let start = (oc * self.in_c + ic) * self.k * self.k;
+        start..start + self.k * self.k
+    }
+
+    pub fn forward(&self, x: &Vol, out: &mut Vol) {
         let (h, w) = (x.h, x.w);
-        let mut out = Vol::zeros(self.out_c, h, w);
-        let k = self.k;
-        let pad = self.pad;
+        out.reset(self.out_c, h, w);
         for oc in 0..self.out_c {
-            for oy in 0..h {
-                for ox in 0..w {
-                    let mut sum = self.b[oc];
-                    for ic in 0..self.in_c {
-                        for ky in 0..k {
-                            let iy = oy + ky;
-                            if iy < pad || iy - pad >= h { continue; }
-                            let yy = iy - pad;
-                            for kx in 0..k {
-                                let ix = ox + kx;
-                                if ix < pad || ix - pad >= w { continue; }
-                                let xx = ix - pad;
-                                sum += x.get(ic, yy, xx) * self.w[self.widx(oc, ic, ky, kx)];
-                            }
-                        }
+            let out = out.channel_mut(oc);
+            out.fill(self.b[oc]);
+            for ic in 0..self.in_c {
+                let input = x.channel(ic);
+                for (tap, &weight) in taps(self.k, h, w).zip(&self.w[self.kernel(oc, ic)]) {
+                    for y in tap.rows.clone() {
+                        let (o, i) = tap.spans(y, w);
+                        axpy(&mut out[o], weight, &input[i]);
                     }
-                    let oi = out.idx(oc, oy, ox);
-                    out.data[oi] = sum;
                 }
             }
         }
-        out
     }
 
-    pub fn backward(&mut self, grad_out: &Vol) -> Vol {
-        let (h, w) = (self.input.h, self.input.w);
-        let mut grad_in = Vol::zeros(self.in_c, h, w);
-        let k = self.k;
-        let pad = self.pad;
+    /// Adds the gradients of the weights for `grad_out` to `grads` (`x` was the input),
+    /// and with `grad_in`, gives the gradient with respect to x too.
+    pub fn backward(&self, x: &Vol, grad_out: &Vol, grads: &mut Conv, mut grad_in: Option<&mut Vol>) {
+        let (h, w) = (x.h, x.w);
+        if let Some(grad_in) = grad_in.as_deref_mut() {
+            grad_in.reset(self.in_c, h, w);
+        }
         for oc in 0..self.out_c {
-            for oy in 0..h {
-                for ox in 0..w {
-                    let g = grad_out.get(oc, oy, ox);
-                    if g == 0.0 { continue; }
-                    self.db[oc] += g;
-                    for ic in 0..self.in_c {
-                        for ky in 0..k {
-                            let iy = oy + ky;
-                            if iy < pad || iy - pad >= h { continue; }
-                            let yy = iy - pad;
-                            for kx in 0..k {
-                                let ix = ox + kx;
-                                if ix < pad || ix - pad >= w { continue; }
-                                let xx = ix - pad;
-                                let wi = self.widx(oc, ic, ky, kx);
-                                self.dw[wi] += g * self.input.get(ic, yy, xx);
-                                let gi = grad_in.idx(ic, yy, xx);
-                                grad_in.data[gi] += g * self.w[wi];
-                            }
+            let g = grad_out.channel(oc);
+            grads.b[oc] += g.iter().sum::<f32>();
+            for ic in 0..self.in_c {
+                let input = x.channel(ic);
+                for (tap, t) in taps(self.k, h, w).zip(self.kernel(oc, ic)) {
+                    let mut sum = 0.0;
+                    for y in tap.rows.clone() {
+                        let (o, i) = tap.spans(y, w);
+                        sum += dot(&g[o], &input[i]);
+                    }
+                    grads.w[t] += sum;
+                    if let Some(grad_in) = grad_in.as_deref_mut() {
+                        let grad_in = grad_in.channel_mut(ic);
+                        for y in tap.rows.clone() {
+                            let (o, i) = tap.spans(y, w);
+                            axpy(&mut grad_in[i], self.w[t], &g[o]);
                         }
                     }
                 }
             }
         }
-        grad_in
-    }
-
-    pub fn zero_grad(&mut self) {
-        self.dw.iter_mut().for_each(|v| *v = 0.0);
-        self.db.iter_mut().for_each(|v| *v = 0.0);
-    }
-
-    pub fn step(&mut self, lr: f32, scale: f32) {
-        for i in 0..self.w.len() { self.w[i] -= lr * self.dw[i] * scale; }
-        for i in 0..self.b.len() { self.b[i] -= lr * self.db[i] * scale; }
     }
 }
 
-pub struct MaxPool {
-    argmax: Vec<usize>,
-    in_c: usize,
-    in_h: usize,
-    in_w: usize,
+/// One weight of a k×k kernel over an h×w plane: output (y, x) reads input (y + dy, x + dx).
+/// `rows` and `cols` are the outputs for which that lies inside the plane.
+struct Tap {
+    dy: isize,
+    dx: isize,
+    rows: Range<usize>,
+    cols: Range<usize>,
 }
 
-impl MaxPool {
-    pub fn new() -> MaxPool { MaxPool { argmax: Vec::new(), in_c: 0, in_h: 0, in_w: 0 } }
+impl Tap {
+    /// The part of output row y the tap reaches, and the input it reads there, as
+    /// ranges in the planes.
+    fn spans(&self, y: usize, w: usize) -> (Range<usize>, Range<usize>) {
+        let out = y * w + self.cols.start;
+        let input = out.wrapping_add_signed(self.dy * w as isize + self.dx);
+        let len = self.cols.len();
+        (out..out + len, input..input + len)
+    }
+}
 
-    pub fn forward(&mut self, x: &Vol) -> Vol {
-        let (oh, ow) = (x.h / 2, x.w / 2);
-        self.in_c = x.c;
-        self.in_h = x.h;
-        self.in_w = x.w;
-        self.argmax = vec![0; x.c * oh * ow];
-        let mut out = Vol::zeros(x.c, oh, ow);
-        for c in 0..x.c {
-            for oy in 0..oh {
-                for ox in 0..ow {
-                    let mut best = f32::MIN;
-                    let mut bi = 0;
-                    for j in 0..4 {
-                        let yy = oy * 2 + j / 2;
-                        let xx = ox * 2 + j % 2;
-                        let v = x.get(c, yy, xx);
-                        if v > best { best = v; bi = j; }
-                    }
-                    let oi = out.idx(c, oy, ox);
-                    out.data[oi] = best;
-                    self.argmax[oi] = bi;
-                }
+/// The taps of a k×k kernel in row-major order (the weights' order).
+fn taps(k: usize, h: usize, w: usize) -> impl Iterator<Item = Tap> {
+    let pad = (k / 2) as isize;
+    // The outputs o in 0..n whose input o + d is in 0..n too.
+    let inside = |d: isize, n: usize| d.min(0).unsigned_abs()..n - d.max(0).unsigned_abs();
+    (0..k as isize).flat_map(move |ky| {
+        (0..k as isize).map(move |kx| {
+            let (dy, dx) = (ky - pad, kx - pad);
+            Tap { dy, dx, rows: inside(dy, h), cols: inside(dx, w) }
+        })
+    })
+}
+
+/// 2×2 max-pooling with stride 2: `out` gets the largest value of each block, `winners`
+/// which of its four cells that was (0..4, row-major).
+pub fn max_pool(x: &Vol, out: &mut Vol, winners: &mut Vec<u8>) {
+    out.reset(x.c, x.h / 2, x.w / 2);
+    winners.clear();
+    winners.resize(out.data.len(), 0);
+    let mut i = 0;
+    for c in 0..x.c {
+        for y in 0..out.h {
+            for x_out in 0..out.w {
+                let (y0, x0) = (2 * y, 2 * x_out);
+                let block = [x.get(c, y0, x0), x.get(c, y0, x0 + 1), x.get(c, y0 + 1, x0), x.get(c, y0 + 1, x0 + 1)];
+                let winner = argmax(&block);
+                out.data[i] = block[winner];
+                winners[i] = winner as u8;
+                i += 1;
             }
         }
-        out
-    }
-
-    pub fn backward(&self, grad_out: &Vol) -> Vol {
-        let mut grad_in = Vol::zeros(self.in_c, self.in_h, self.in_w);
-        let (oh, ow) = (grad_out.h, grad_out.w);
-        for c in 0..grad_out.c {
-            for oy in 0..oh {
-                for ox in 0..ow {
-                    let oi = grad_out.idx(c, oy, ox);
-                    let j = self.argmax[oi];
-                    let yy = oy * 2 + j / 2;
-                    let xx = ox * 2 + j % 2;
-                    let gi = grad_in.idx(c, yy, xx);
-                    grad_in.data[gi] = grad_out.data[oi];
-                }
-            }
-        }
-        grad_in
     }
 }
 
+/// Max-pooling backward: each gradient goes to the cell that won its block, the other
+/// cells get none. `grad_in` takes the shape of the pooling's input, `input`.
+pub fn max_pool_backward(input: &Vol, grad_out: &[f32], winners: &[u8], grad_in: &mut Vol) {
+    grad_in.reset(input.c, input.h, input.w);
+    let mut i = 0;
+    for c in 0..input.c {
+        for y in 0..input.h / 2 {
+            for x in 0..input.w / 2 {
+                let winner = usize::from(winners[i]);
+                let (y_in, x_in) = (2 * y + winner / 2, 2 * x + winner % 2);
+                grad_in.data[(c * input.h + y_in) * input.w + x_in] = grad_out[i];
+                i += 1;
+            }
+        }
+    }
+}
+
+/// A fully connected layer: out = W·x + b.
+#[derive(Clone, Debug)]
 pub struct Dense {
     pub n_in: usize,
     pub n_out: usize,
-    pub w: Vec<f32>,
-    pub b: Vec<f32>,
-    pub dw: Vec<f32>,
-    pub db: Vec<f32>,
-    input: Vec<f32>,
+    pub w: Vec<f32>, // n_out × n_in
+    pub b: Vec<f32>, // n_out
 }
 
 impl Dense {
-    pub fn new(n_in: usize, n_out: usize, rng: &mut Rng) -> Dense {
+    /// He initialization.
+    pub fn new(n_in: usize, n_out: usize, rng: &mut Rng) -> Self {
         let scale = (2.0 / n_in as f32).sqrt();
-        let w: Vec<f32> = (0..n_in * n_out).map(|_| rng.gaussian() * scale).collect();
-        Dense {
-            n_in,
-            n_out,
-            w,
-            b: vec![0.0; n_out],
-            dw: vec![0.0; n_in * n_out],
-            db: vec![0.0; n_out],
-            input: Vec::new(),
-        }
+        let w = (0..n_in * n_out).map(|_| rng.gaussian() * scale).collect();
+        Self { n_in, n_out, w, b: vec![0.0; n_out] }
     }
 
-    pub fn forward(&mut self, x: &[f32]) -> Vec<f32> {
-        self.input = x.to_vec();
-        let mut out = vec![0.0f32; self.n_out];
-        for j in 0..self.n_out {
-            let mut sum = self.b[j];
-            let base = j * self.n_in;
-            for i in 0..self.n_in {
-                sum += x[i] * self.w[base + i];
+    /// The same shape, all zeros (for gradients).
+    pub fn zeros_like(&self) -> Self {
+        Self { w: vec![0.0; self.w.len()], b: vec![0.0; self.b.len()], ..*self }
+    }
+
+    pub fn forward(&self, x: &[f32], out: &mut Vec<f32>) {
+        out.clear();
+        out.extend(self.w.chunks_exact(self.n_in).zip(&self.b).map(|(row, b)| b + dot(row, x)));
+    }
+
+    /// Adds the gradients of the weights for `grad_out` to `grads` (`x` was the input),
+    /// and with `grad_in`, gives the gradient with respect to x too.
+    pub fn backward(&self, x: &[f32], grad_out: &[f32], grads: &mut Dense, mut grad_in: Option<&mut Vec<f32>>) {
+        if let Some(grad_in) = grad_in.as_deref_mut() {
+            grad_in.clear();
+            grad_in.resize(self.n_in, 0.0);
+        }
+        let rows = self.w.chunks_exact(self.n_in).zip(grads.w.chunks_exact_mut(self.n_in));
+        for (((row, grad_row), grad_b), &g) in rows.zip(&mut grads.b).zip(grad_out) {
+            if g == 0.0 {
+                continue; // a unit behind a ReLU that was off
             }
-            out[j] = sum;
-        }
-        out
-    }
-
-    pub fn backward(&mut self, grad_out: &[f32]) -> Vec<f32> {
-        let mut grad_in = vec![0.0f32; self.n_in];
-        for j in 0..self.n_out {
-            let g = grad_out[j];
-            self.db[j] += g;
-            let base = j * self.n_in;
-            for i in 0..self.n_in {
-                self.dw[base + i] += g * self.input[i];
-                grad_in[i] += g * self.w[base + i];
+            *grad_b += g;
+            axpy(grad_row, g, x);
+            if let Some(grad_in) = grad_in.as_deref_mut() {
+                axpy(grad_in, g, row);
             }
         }
-        grad_in
-    }
-
-    pub fn zero_grad(&mut self) {
-        self.dw.iter_mut().for_each(|v| *v = 0.0);
-        self.db.iter_mut().for_each(|v| *v = 0.0);
-    }
-
-    pub fn step(&mut self, lr: f32, scale: f32) {
-        for i in 0..self.w.len() { self.w[i] -= lr * self.dw[i] * scale; }
-        for i in 0..self.b.len() { self.b[i] -= lr * self.db[i] * scale; }
     }
 }
 
-pub fn relu_inplace(v: &mut [f32]) {
-    for x in v.iter_mut() {
-        if *x < 0.0 { *x = 0.0; }
+pub fn relu(values: &mut [f32]) {
+    for v in values {
+        *v = v.max(0.0);
     }
 }
 
-pub fn softmax(logits: &[f32]) -> Vec<f32> {
-    let m = logits.iter().cloned().fold(f32::MIN, f32::max);
-    let mut e: Vec<f32> = logits.iter().map(|v| (v - m).exp()).collect();
-    let s: f32 = e.iter().sum();
-    for v in e.iter_mut() { *v /= s; }
-    e
+/// ReLU backward: no gradient where the ReLU's output was 0.
+pub fn relu_backward(grad: &mut [f32], output: &[f32]) {
+    for (g, &o) in grad.iter_mut().zip(output) {
+        if o <= 0.0 {
+            *g = 0.0;
+        }
+    }
+}
+
+/// Turns logits into probabilities, in place.
+pub fn softmax(values: &mut [f32]) {
+    let max = values.iter().copied().fold(f32::MIN, f32::max);
+    for v in values.iter_mut() {
+        *v = (*v - max).exp();
+    }
+    let sum: f32 = values.iter().sum();
+    for v in values {
+        *v /= sum;
+    }
 }

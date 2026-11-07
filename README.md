@@ -6,10 +6,10 @@ of both convolutional layers and both pooling layers, the learned 3×3 filters, 
 output probabilities update in real time.
 
 The network — convolutions, max-pooling, fully-connected layers, ReLU, softmax,
-**backpropagation and training** — is written from scratch in a dependency-free crate
-and is fully unit-tested (including a numerical gradient check). It trains on MNIST and
-reaches about **98% test accuracy**. Rendering is done with
-[macroquad](https://macroquad.rs).
+**backpropagation and training** — is written from scratch, with no ML libraries (the
+core crate only uses `flate2` to unpack the dataset). It trains on MNIST on all CPU
+cores in well under a minute and reaches about **98% test accuracy**. Rendering is done
+with [macroquad](https://macroquad.rs).
 
 ## Screenshot
 ![Screenshot](screenshot.png)
@@ -28,7 +28,7 @@ Trained with mini-batch SGD and cross-entropy.
 
 ## Requirements
 
-- A recent stable Rust toolchain (Rust ≥ 1.80 recommended).
+- Rust 1.88 or newer (edition 2024): `rustup update stable`.
 - A GPU with OpenGL (macroquad). On **Linux** you may also need:
   `sudo apt install libx11-dev libxi-dev libgl1-mesa-dev libasound2-dev`.
 
@@ -54,35 +54,20 @@ cd ..
 cargo run --release
 ```
 
-On the first launch, if `cnn_weights.bin` is not present, the app trains the network in
-the background (about a minute or two) while showing progress, then caches the weights.
-On later launches it loads the cache instantly. After it is ready, draw a digit in the
-left panel and watch the feature maps light up.
+On the first launch, if `weights.bin` is not present, the app trains the network in the
+background while showing progress and test accuracy, then caches the weights in
+`weights.bin`. On later launches it loads the cache instantly. After it is ready, draw a
+digit in the left panel and watch the feature maps light up.
 
 If you prefer to train ahead of time (and see per-epoch test accuracy in the terminal):
 
 ```
 cargo run -p cnn_core --release --example train
 # optional: cargo run -p cnn_core --release --example train -- data 30000 6
-# args: <data-dir> <train-images> <epochs>
+# args: <data-dir> <train-images> <epochs>   (defaults: data 20000 4, as in the app)
 ```
 
-This writes `cnn_weights.bin`, which the app then loads.
-
-## Tests
-
-```
-cargo test -p cnn_core
-```
-
-What is covered:
-
-- A **numerical gradient check** comparing analytic backprop to finite differences. The
-  smooth head (dense → softmax → cross-entropy) is checked to a tight tolerance; the
-  layers behind ReLU are checked statistically by median error to tolerate the expected
-  kink artifacts of finite differences.
-- Max-pooling forward/backward (argmax routing), softmax, forward shapes, and a
-  weight save/load round-trip.
+This writes `weights.bin`, which the app then loads.
 
 ## How the visualization works
 
@@ -96,10 +81,11 @@ it learned.
 
 ```
 cnn-digit-viz/
-├─ core/                  # no rendering, fully unit-tested
-│  ├─ src/tensor.rs       # Vol (C×H×W tensor), PRNG
-│  ├─ src/layers.rs       # Conv, MaxPool, Dense, ReLU, softmax (fwd + bwd)
-│  ├─ src/cnn.rs          # the model: forward, backprop, train, save/load
+├─ core/                  # the network, no rendering
+│  ├─ src/tensor.rs       # Vol (C×H×W tensor), PRNG, vector math
+│  ├─ src/layers.rs       # Conv, max-pool, Dense, ReLU, softmax (fwd + bwd)
+│  ├─ src/cnn.rs          # the model: forward, backprop, save/load
+│  ├─ src/train.rs        # multi-threaded mini-batch SGD, test accuracy
 │  ├─ src/mnist.rs        # gz IDX loader + drawn-digit preprocessing
 │  └─ examples/train.rs   # headless training, prints accuracy, saves weights
 └─ app/                   # macroquad UI (the binary)
