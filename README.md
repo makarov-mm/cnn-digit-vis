@@ -1,5 +1,14 @@
 # CNN Feature Maps (Rust)
 
+[![license MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+![Rust edition 2024](https://img.shields.io/badge/Rust%20edition-2024-383838?logo=rust&logoColor=white)
+![Macroquad](https://img.shields.io/badge/Macroquad-363636)
+
+[![GitHub Sponsors](https://img.shields.io/github/sponsors/makarov-mm?style=flat&logo=github)](https://github.com/sponsors/makarov-mm)
+[![LinkedIn](https://img.shields.io/badge/LinkedIn-0A66C2?logo=linkedin&logoColor=white)](https://www.linkedin.com/in/makarov-mm/)
+[![Threads](https://img.shields.io/badge/Threads-000000?logo=threads&logoColor=white)](https://www.threads.net/@m.m.makarov)
+[![Instagram](https://img.shields.io/badge/Instagram-E4405F?logo=instagram&logoColor=white)](https://www.instagram.com/m.m.makarov/)
+
 Draw a digit with the mouse and watch a convolutional neural network recognize it,
 with **every feature map shown live**. As you draw, you see the input, the activations
 of both convolutional layers and both pooling layers, the learned 3×3 filters, and the
@@ -94,6 +103,4 @@ cnn-digit-viz/
 
 ## Support
 
-If you found this project interesting or useful, you can support my work:
-
-[![GitHub Sponsors](https://img.shields.io/github/sponsors/makarov-mm?style=flat&logo=github)](https://github.com/sponsors/makarov-mm)
+If you found this project interesting or useful, you can [support my work on GitHub Sponsors](https://github.com/sponsors/makarov-mm).
